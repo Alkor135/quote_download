@@ -32,6 +32,19 @@ WAL. Допустимый период заканчивается вчерашн
 | `--output` | Отдельный каталог результата. По умолчанию `C:\data_quote\tick_data_merged`. |
 | `--refresh` | Пересобрать все доступные разделы указанного периода. |
 
+## Просмотр первых и последних строк
+
+`show_tick_parquet_samples.py` выводит по пять первых и последних строк
+всей доступной истории отдельно для RTS и MIX в порядке времени МСК.
+По умолчанию использует каталог `C:\data_quote\tick_data_merged`.
+Параметр `--root` задаёт другой каталог архива. Путь к одному Parquet
+переключает просмотр на этот файл и сохраняет порядок записанных строк.
+
+```powershell
+.\.venv\Scripts\python.exe .\tick_data_merged\show_tick_parquet_samples.py
+.\.venv\Scripts\python.exe .\tick_data_merged\show_tick_parquet_samples.py "C:\data_quote\tick_data_merged\MIX\2026\12\2026-12-01_MXZ6.parquet"
+```
+
 ## Правила сверки
 
 - Для исторического дня за основу берутся биржевые сделки Т‑Банка. При
@@ -56,7 +69,9 @@ WAL. Допустимый период заканчивается вчерашн
   (`1` Т‑Банк, `2` QScalp, `4` QUIK). `trade_num` и `open_interest` могут
   быть пустыми. `time_precision_us` равен `1` или `1000`, пустое значение
   обозначает служебное время кадра QScalp. Поля `ts_msk`, `price`, `quantity`,
-  `direction`, `trade_source` и `source_row` совместимы с дневными архивами.
+  `direction` и `source_row` совместимы с дневными архивами. При чтении
+  исходных Parquet поле `trade_source` используется для отбора сделок
+  `EXCHANGE`. В итоговой схеме происхождение задают `source` и `source_mask`.
 
 ## Повторный запуск и отчёт
 

@@ -2,7 +2,8 @@ r"""Собирает сверенную историю сделок RTS и MIX �
 
 Обрабатывает календарные даты по вчерашний день МСК. В QUIK читает короткие
 снимки недельных SQLite, в других источниках читает дневные Parquet. Сохраняет
-отдельный Parquet на дату и контракт. Сопоставление сделок выполняет модуль
+биржевые сделки в отдельный Parquet на дату и контракт с полями source и
+source_mask для происхождения строк. Сопоставление сделок выполняет модуль
 src/reconcile.py. Реестр фиксирует входные данные и сверку. Полоса прогресса
 показывает этапы поиска источников и обработки разделов.
 
@@ -48,7 +49,7 @@ DAY_US = 86_400_000_000
 MSK_OFFSET_US = 10_800_000_000
 QUIK_RECORD = Struct("<qqdqq")
 PARTITION_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})_([A-Z0-9]+)\.parquet\Z")
-VERSION = 1
+VERSION = 2
 QUIK_COLUMNS = "exchange_ts_us, trade_num, price, qty, flags"
 
 
@@ -220,12 +221,13 @@ def reconcile_partition(output: Path, key: ArchiveKey, sources: dict, cache: sql
     counts = {SOURCE_NAMES[source]: len(rows) for source, rows in inputs.items()}
     published = Counter(SOURCE_NAMES[tick.source] for tick in combined)
     if combined:
-        rows = [(tick.ts, tick.price, tick.qty, tick.side, "EXCHANGE", index, tick.number, tick.interest,
+        rows = [(tick.ts, tick.price, tick.qty, tick.side, index, tick.number, tick.interest,
                  SOURCE_NAMES[tick.source], tick.mask, tick.precision)
                 for index, tick in enumerate(combined, start=1)]
         save_parquet(output, key, rows, archive_source="Merged", metadata={"merge_version": str(VERSION)},
                      extra_fields=(("trade_num", pa.int64()), ("open_interest", pa.int64()), ("source", pa.string()),
-                                   ("source_mask", pa.uint8()), ("time_precision_us", pa.int16())))
+                                   ("source_mask", pa.uint8()), ("time_precision_us", pa.int16())),
+                     include_trade_source=False)
     elif stamp is not None:
         raise ValueError(f"{key.day} {key.secid}: входные файлы пусты, предыдущий Parquet сохранён.")
 

@@ -40,9 +40,18 @@ python -m unittest discover -s tests -p test_qscalp_download_ticks.py
 ```
 
 `test_merge_ticks.py` проверяет сопоставление трёх источников, кратность
-сделок, чтение SQLite QUIK с WAL, переход даты МСК и вывод прогресса.
+сделок, фильтрацию по `trade_source`, чтение SQLite QUIK с WAL, переход даты
+МСК и вывод прогресса.
 Использует PyArrow из `T-Bank/requirements.txt`.
 
 ```powershell
 python -m unittest discover -s tests -p test_merge_ticks.py
+```
+
+`test_show_tick_parquet_samples.py` проверяет выбор первых и последних строк
+из нескольких групп Parquet и сопоставление краёв истории при наличии двух
+контрактов в один день.
+
+```powershell
+python -m unittest discover -s tests -p test_show_tick_parquet_samples.py
 ```

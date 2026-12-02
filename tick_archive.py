@@ -1,12 +1,14 @@
 r"""Общие операции для дневных архивов тиков RTS и MIX.
 
 Планирует даты и контракты, следит за покрытием каждого источника, публикует
-дневные Parquet и пропускает готовые файлы при повторном запуске.
+дневные Parquet и пропускает готовые файлы при повторном запуске. Загрузчики
+архивов сохраняют поле trade_source, объединитель записывает схему без него.
 
 Примеры запуска загрузчиков из корня проекта
 
     python .\T-Bank\download_ticks.py --from 2023-03-15 --to 2023-03-16
     python .\QScalp\download_ticks.py --from 2023-03-15 --to 2023-03-16
+    python .\tick_data_merged\merge_ticks.py --from 2023-03-15 --to 2023-03-16
 """
 
 
@@ -285,24 +287,28 @@ def plan_jobs(contracts: Iterable[Contract], start: date, end: date,
 
 
 def save_parquet(output: Path, key: ArchiveKey, trades: list[tuple], *, archive_source: str,
-                 metadata: dict[str, str], extra_fields: tuple = ()) -> int:
+                 metadata: dict[str, str], extra_fields: tuple = (), include_trade_source: bool = True) -> int:
     """Записывает строки trades в дневной Parquet key и возвращает число сделок.
 
     В metadata передаются поля источника, extra_fields задаёт дополнительные
-    колонки после общей схемы. Новый файл публикуется атомарно после проверки.
+    колонки после общей схемы. При include_trade_source=False поле
+    trade_source отсутствует и в trades, и в файле. Новый файл публикуется
+    атомарно после проверки.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     if not trades:
         raise ValueError("Получен архив без сделок.")
-    trades.sort(key=lambda row: (row[0], row[5]))
+    source_fields = [("trade_source", pa.string())] if include_trade_source else []
     schema = pa.schema([
         ("ts_msk", pa.timestamp("us")), ("price", pa.int32()), ("quantity", pa.int32()),
-        ("direction", pa.int8()), ("trade_source", pa.string()), ("source_row", pa.int32()),
+        ("direction", pa.int8()), *source_fields, ("source_row", pa.int32()),
         *extra_fields,
     ], metadata={**metadata, "asset": key.asset, "secid": key.secid, "archive_date": key.day.isoformat(),
                  "timezone": "Europe/Moscow", "archive_source": archive_source})
+    row_index = schema.get_field_index("source_row")
+    trades.sort(key=lambda row: (row[0], row[row_index]))
     table = pa.Table.from_arrays([pa.array(values, type=field.type)
                                   for values, field in zip(zip(*trades), schema, strict=True)], schema=schema)
     destination = key.path_in(output)
@@ -311,8 +317,8 @@ def save_parquet(output: Path, key: ArchiveKey, trades: list[tuple], *, archive_
                             delete=False) as temporary:
         staged = Path(temporary.name)
     try:
-        pq.write_table(table, staged, compression="zstd", row_group_size=65_536,
-                       use_dictionary=["direction", "trade_source", "price"])
+        dictionary_columns = [name for name in ("direction", "trade_source", "price") if name in schema.names]
+        pq.write_table(table, staged, compression="zstd", row_group_size=65_536, use_dictionary=dictionary_columns)
         if pq.read_metadata(staged).num_rows != len(trades):
             raise ValueError("Число записанных сделок не совпадает с исходным архивом.")
         os.replace(staged, destination)

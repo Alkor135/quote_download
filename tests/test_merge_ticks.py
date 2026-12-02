@@ -102,6 +102,15 @@ class MergeTicksTests(unittest.TestCase):
         self.assertEqual(ticks[100]["open_interest"], 789)
         self.assertEqual((ticks[101]["source_mask"], ticks[102]["source_mask"]), (2, 4))
 
+    def test_trade_source_is_used_for_input_filtering_only(self):
+        """Оставляет биржевую сделку и исключает trade_source из итоговой схемы."""
+        rows = [(self.ts, 100, 1, 1, "EXCHANGE", 1), (self.ts, 101, 2, -1, "DEALER", 2)]
+        save_parquet(self.bank, self.key, rows, archive_source="T-Bank", metadata={})
+        self.run_merge()
+        self.assertIn("trade_source", pq.read_schema(self.key.path_in(self.bank)).names)
+        self.assertNotIn("trade_source", pq.read_schema(self.key.path_in(self.output)).names)
+        self.assertEqual([row["price"] for row in self.result()], [100])
+
     def test_identical_trades_keep_multiplicity_and_uncertain_ids_remain_null(self):
         """Одинаковые сделки остаются двумя строками, номер ставится лишь при однозначности."""
         self.add_archive("T-Bank", [(self.ts, 100, 1), (self.ts, 100, 1)])
