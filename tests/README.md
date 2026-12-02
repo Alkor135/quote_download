@@ -14,3 +14,16 @@
 ```powershell
 python -m unittest discover -s tests -p test_moex_futures_expirations.py
 ```
+
+`test_tbank_download_ticks.py` проверяет выбор контрактов перед экспирацией,
+выходные, московское время с микросекундами и сохранение совпадающих сделок.
+Также проверяются докачка архива после HTTP 404, пропуск готовых файлов,
+повторная проверка старых пропусков, восстановление повреждённого файла и
+сохранность Parquet при ошибке обновления. При сбое ИСС для одного актива
+проверяется план загрузки для второго.
+Используются временная папка, реальные SQLite и Parquet и локальные примеры
+ответов Т-Банка. Требуется PyArrow из `T-Bank/requirements.txt`.
+
+```powershell
+python -m unittest discover -s tests -p test_tbank_download_ticks.py
+```
