@@ -38,3 +38,11 @@ python -m unittest discover -s tests -p test_tbank_download_ticks.py
 ```powershell
 python -m unittest discover -s tests -p test_qscalp_download_ticks.py
 ```
+
+`test_merge_ticks.py` проверяет сопоставление трёх источников, кратность
+сделок, чтение SQLite QUIK с WAL, переход даты МСК и вывод прогресса.
+Использует PyArrow из `T-Bank/requirements.txt`.
+
+```powershell
+python -m unittest discover -s tests -p test_merge_ticks.py
+```

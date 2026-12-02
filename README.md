@@ -27,6 +27,9 @@ python .\T-Bank\download_ticks.py --from 2023-03-15 --to 2023-03-16
 python .\QScalp\download_ticks.py --from 2023-03-15 --to 2023-03-16
 ```
 
+[Сверенная история](tick_data_merged/README.md) объединяет архивы Т‑Банка и
+QScalp с тиками QUIK в Parquet по датам и контрактам, по вчерашний день МСК.
+
 ## Календарь экспираций фьючерсов MOEX
 
 `moex_futures_expirations.py` создаёт и обновляет
