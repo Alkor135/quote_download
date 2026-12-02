@@ -14,6 +14,19 @@
 того же контракта с отдельной отметкой в `FilledQuotes`.
 БД SQLite 3: `C:\data_quote\day2\RTS_day2.db` и `C:\data_quote\day2\MIX_day2.db`.
 
+## Дневные архивы тиков RTS и MIX
+
+[Т-Банк](T-Bank/README.md) и [QScalp](QScalp/README.md) сохраняют сделки в
+отдельные архивы Parquet. Модуль `tick_archive.py` используется обоими
+загрузчиками. Он выбирает контракты по CSV экспираций, записывает дневные файлы
+и ведёт реестр покрытия для докачки. Параметры передаются соответствующему
+загрузчику.
+
+```powershell
+python .\T-Bank\download_ticks.py --from 2023-03-15 --to 2023-03-16
+python .\QScalp\download_ticks.py --from 2023-03-15 --to 2023-03-16
+```
+
 ## Календарь экспираций фьючерсов MOEX
 
 `moex_futures_expirations.py` создаёт и обновляет

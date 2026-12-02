@@ -27,3 +27,14 @@ python -m unittest discover -s tests -p test_moex_futures_expirations.py
 ```powershell
 python -m unittest discover -s tests -p test_tbank_download_ticks.py
 ```
+
+`test_qscalp_download_ticks.py` проверяет декодирование QSH v4, точность
+МСК, сохранение совпадающих сделок и защиту Parquet при обрыве записи QSH.
+Проверяются поиск контракта под старым и новым именем, однократное чтение
+дневного каталога и отказ от использования реестра другого источника.
+Отдельно проверяется защита старого Parquet Т-Банка без реестра.
+Требуется PyArrow из `QScalp/requirements.txt`.
+
+```powershell
+python -m unittest discover -s tests -p test_qscalp_download_ticks.py
+```
