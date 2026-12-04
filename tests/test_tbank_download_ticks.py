@@ -13,8 +13,10 @@ from datetime import date
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from moex_futures_expirations import Contract
+from tick_archive import record_status
 
 
 def archive_payload(secid, day="2023-03-16"):
@@ -80,6 +82,34 @@ class TickArchiveTests(unittest.TestCase):
                                 date(2023, 3, 20))
         actual = sorted(path.name for path in self.output.rglob("*.parquet"))
         self.assertEqual(actual, ["2023-03-18_RIM3.parquet", "2023-03-19_RIM3.parquet"])
+
+    def test_main_reports_latest_ready_dates_outside_requested_range(self):
+        expirations = self.output / "expirations.csv"
+        expirations.write_text(
+            "ASSETCODE,SECID,SHORTNAME,EXPIRATION_DATE\nRTS,RIH3,RTS-3.23,2023-03-16\n",
+            encoding="utf-8",
+        )
+        key = self.module.ArchiveKey
+        with closing(self.module.open_coverage(self.output)) as connection:
+            record_status(connection, self.key, "ready", rows=3)
+            record_status(connection, self.other, "ready", rows=3)
+            record_status(connection, key(self.key.day, "RTS", "RIU3"), "missing")
+            record_status(connection, key(date(2023, 3, 17), "RTS", "RIM3"), "pending")
+            record_status(connection, key(date(2023, 3, 15), "MIX", "MXH3"), "ready", rows=3)
+            record_status(connection, key(date(2023, 3, 16), "MIX", "MXH3"), "error")
+
+        with (
+            patch.object(self.module.ArchiveTransport, "fetch", return_value=None),
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            exit_code = self.module.main([
+                "--expirations", str(expirations), "--output", str(self.output), "--instruments", "RTS",
+                "--from", "2023-01-03", "--to", "2023-01-03",
+            ])
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("RTS: последняя сохранённая дата 2023-03-16 (RIH3, RIM3).", stdout.getvalue())
+        self.assertIn("MIX: последняя сохранённая дата 2023-03-15 (MXH3).", stdout.getvalue())
 
     def test_incremental_run_fetches_only_pending_pair(self):
         """Проверяет, что повторный запуск скачивает появившийся архив и пропускает готовый."""

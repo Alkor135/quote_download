@@ -14,6 +14,7 @@ from datetime import date
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from moex_futures_expirations import Contract
 
@@ -138,6 +139,25 @@ class QScalpDownloadTests(unittest.TestCase):
             self.common.open_coverage(self.output, archive_source="QScalp").close()
         self.common.open_coverage(self.output, archive_source="T-Bank").close()
         self.assertEqual(path.read_bytes(), original)
+
+    def test_main_reports_new_archive_date_and_asset_without_data(self):
+        expirations = self.output / "expirations.csv"
+        expirations.write_text(
+            "ASSETCODE,SECID,SHORTNAME,EXPIRATION_DATE\nRTS,RIM3,RTS-6.23,2023-06-15\n",
+            encoding="utf-8",
+        )
+        with (
+            patch.object(self.module.QScalpSource, "fetch", return_value=qsh_payload("RIM3")),
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            exit_code = self.module.main([
+                "--expirations", str(expirations), "--output", str(self.output), "--instruments", "RTS",
+                "--from", "2023-03-15", "--to", "2023-03-15",
+            ])
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("RTS: последняя сохранённая дата 2023-03-15 (RIM3).", stdout.getvalue())
+        self.assertIn("MIX: сохранённых данных нет.", stdout.getvalue())
 
 
 if __name__ == "__main__":

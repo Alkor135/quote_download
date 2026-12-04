@@ -3,6 +3,7 @@ r"""Общие операции для дневных архивов тиков 
 Планирует даты и контракты, следит за покрытием каждого источника, публикует
 дневные Parquet и пропускает готовые файлы при повторном запуске. Загрузчики
 архивов сохраняют поле trade_source, объединитель записывает схему без него.
+После загрузки выводит последние даты готовых архивов из реестра.
 
 Примеры запуска загрузчиков из корня проекта
 
@@ -364,9 +365,14 @@ def ready_rows(path: Path, key: ArchiveKey, archive_source: str) -> int | None:
 def synchronize(output: Path, jobs: list[ArchiveKey], fetch_archive: FetchArchive,
                 today: date, *, write_archive: WriteArchive, archive_source: str,
                 retry_missing: bool = False, refresh: bool = False) -> int:
-    """Загружает запланированные архивы, восстанавливает реестр и возвращает число ошибок."""
+    """Докачивает jobs в output и выводит последние готовые даты RTS и MIX из реестра.
+
+    Функции fetch_archive и write_archive читают и записывают архивы archive_source.
+    Дата today определяет давность пропусков. Флаги retry_missing и refresh
+    включают повторную проверку старых пропусков и обновление готовых файлов.
+    Возвращает число ошибок загрузки и записи.
+    """
     counts = Counter()
-    latest = defaultdict(list)
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".download.lock").open("a+b") as lock, closing(open_coverage(output, archive_source=archive_source)) as connection:
         lock.seek(0)
@@ -404,7 +410,6 @@ def synchronize(output: Path, jobs: list[ArchiveKey], fetch_archive: FetchArchiv
                         rows = write_archive(output, key, payload)
                         record_status(connection, key, "ready", rows, file=path.stat())
                         counts["saved"] += 1
-                        ready = True
                         print(f"{key.day} {key.secid}: сохранено {rows:,} сделок.", flush=True)
                 except (OSError, HTTPException, ValueError, OverflowError, csv.Error,
                         EOFError, zipfile.BadZipFile, zlib.error) as error:
@@ -413,12 +418,20 @@ def synchronize(output: Path, jobs: list[ArchiveKey], fetch_archive: FetchArchiv
                     counts["errors"] += 1
                     print(f"{key.day} {key.secid}: {error}", file=sys.stderr, flush=True)
 
-            if ready and (not latest[key.asset] or latest[key.asset][0].day == key.day):
-                latest[key.asset].append(key)
+        for asset in sorted(ASSETS):
+            latest = connection.execute("""
+                SELECT archive_date, secid FROM coverage
+                WHERE asset = :asset AND status = 'ready' AND archive_date = (
+                    SELECT MAX(archive_date) FROM coverage WHERE asset = :asset AND status = 'ready'
+                )
+                ORDER BY secid
+            """, {"asset": asset}).fetchall()
+            if latest:
+                secids = ", ".join(secid for _, secid in latest)
+                print(f"{asset}: последняя сохранённая дата {latest[0][0]} ({secids}).")
+            else:
+                print(f"{asset}: сохранённых данных нет.")
 
-    for asset, keys in sorted(latest.items()):
-        secids = ", ".join(key.secid for key in keys)
-        print(f"{asset}: последняя сохранённая дата {keys[0].day} ({secids}).")
     print(f"Сохранено {counts['saved']}, уже было {counts['skipped']}, ожидается {counts['pending']}, "
           f"нет архива {counts['missing']}, ошибок {counts['errors']}.")
     return counts["errors"]
