@@ -7,12 +7,15 @@ source_mask для происхождения строк. Сопоставлен
 src/reconcile.py. Реестр фиксирует входные данные и сверку. Полоса прогресса
 показывает этапы поиска источников и обработки разделов. В конце скрипт
 выводит первую и последнюю даты со сделками в реестре по RTS и MIX.
+При дозаписи полный дневной файл пересчитывается только для изменившихся
+источников или версии сверки. Сделки QScalp и QUIK с биржевыми номерами
+сохраняются, а Т-Банк дополняет отсутствующие даты, контракты и минуты.
 
 Примеры запуска из корня проекта
 
-    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py
-    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py --from 2026-11-30 --to 2026-12-01
-    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py --instruments RTS --from 2026-12-01 --refresh
+    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py --output C:\data_quote\tick_data_merged
+    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py --output C:\data_quote\tick_data_merged --from 2026-11-30 --to 2026-12-01
+    .\.venv\Scripts\python.exe .\tick_data_merged\merge_ticks.py --output C:\data_quote\tick_data_merged --instruments RTS --from 2026-12-01 --refresh
 """
 
 from __future__ import annotations
@@ -41,7 +44,8 @@ import pyarrow.parquet as pq
 from moex_futures_expirations import lock_csv, read_csv_records
 from tick_archive import ASSETS, EXPIRATIONS_PATH, MOSCOW, START_DATE, ArchiveKey, parquet_origin, save_parquet
 from tick_data_merged.src.progress import Progress
-from tick_data_merged.src.reconcile import BANK, QSCALP, QUIK, SOURCE_NAMES, Tick, merge_ticks, minute_differences
+from tick_data_merged.src.reconcile import (BANK, MILLISECOND_US, QSCALP, QUIK, SECOND_US, SOURCE_NAMES,
+                                            Tick, merge_ticks, minute_differences)
 
 
 DATA_ROOT = Path(r"C:\data_quote")
@@ -50,7 +54,7 @@ DAY_US = 86_400_000_000
 MSK_OFFSET_US = 10_800_000_000
 QUIK_RECORD = Struct("<qqdqq")
 PARTITION_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})_([A-Z0-9]+)\.parquet\Z")
-VERSION = 2
+VERSION = 3
 QUIK_COLUMNS = "exchange_ts_us, trade_num, price, qty, flags"
 
 
@@ -160,7 +164,11 @@ def read_quik(path: Path, key: ArchiveKey, expected: str) -> list[Tick]:
 
 
 def read_archive(path: Path, key: ArchiveKey, source: int, expected: list[int]) -> list[Tick]:
-    """Прочитывает биржевые сделки key из Parquet path и проверяет его версию expected."""
+    """Читает биржевые сделки key из Parquet path и проверяет версию expected.
+
+    Для QScalp использует секунду, если все биржевые метки файла кратны секунде.
+    Метки служебных кадров не участвуют в определении точности.
+    """
     base_columns = ["ts_msk", "price", "quantity", "direction", "trade_source"]
     extra = ["trade_num", "open_interest", "exchange_time"] if source == QSCALP else []
     with closing(pq.ParquetFile(path)) as parquet:
@@ -176,6 +184,11 @@ def read_archive(path: Path, key: ArchiveKey, source: int, expected: list[int]) 
     lower = (key.day - EPOCH).days * DAY_US
     stamp = table["ts_msk"].cast(pa.timestamp("us")).cast(pa.int64()).to_pylist()
     columns = [table[column].to_pylist() for column in base_columns[1:] + extra]
+    qscalp_precision = MILLISECOND_US
+    if source == QSCALP and all(ts % SECOND_US == 0 for ts, origin, exchange in
+                               zip(stamp, columns[3], columns[-1], strict=True)
+                               if ts is not None and origin == "EXCHANGE" and exchange):
+        qscalp_precision = SECOND_US
     ticks = []
     for ts, price, qty, side, origin, *details in zip(stamp, *columns, strict=True):
         if ts is None or not lower <= ts < lower + DAY_US:
@@ -186,7 +199,7 @@ def read_archive(path: Path, key: ArchiveKey, source: int, expected: list[int]) 
             raise ValueError(f"{path.name}: некорректное направление или объём сделки.")
         if source == QSCALP:
             number, interest, exchange_time = details
-            ticks.append(Tick(ts, price, qty, side, source, source, 1000 if exchange_time else None,
+            ticks.append(Tick(ts, price, qty, side, source, source, qscalp_precision if exchange_time else None,
                               number, interest))
         else:
             ticks.append(Tick(ts, price, qty, side, source, source, 1))
@@ -195,7 +208,11 @@ def read_archive(path: Path, key: ArchiveKey, source: int, expected: list[int]) 
 
 def reconcile_partition(output: Path, key: ArchiveKey, sources: dict, cache: sqlite3.Connection,
                         *, refresh: bool) -> str:
-    """Обновляет раздел key и реестр cache при изменении источников, возвращает итоговое состояние."""
+    """Собирает раздел key заново при изменении sources, версии или при refresh.
+
+    Публикует дневной Parquet в output атомарно, обновляет реестр cache и
+    возвращает состояние раздела. При ошибке чтения прежний файл сохраняется.
+    """
     identifiers = json.dumps({source: [(str(path), version) for path, version in files]
                               for source, files in sources.items()}, sort_keys=True)
     identity = f"{VERSION}:{identifiers}"
@@ -227,7 +244,7 @@ def reconcile_partition(output: Path, key: ArchiveKey, sources: dict, cache: sql
                 for index, tick in enumerate(combined, start=1)]
         save_parquet(output, key, rows, archive_source="Merged", metadata={"merge_version": str(VERSION)},
                      extra_fields=(("trade_num", pa.int64()), ("open_interest", pa.int64()), ("source", pa.string()),
-                                   ("source_mask", pa.uint8()), ("time_precision_us", pa.int16())),
+                                   ("source_mask", pa.uint8()), ("time_precision_us", pa.int32())),
                      include_trade_source=False)
     elif stamp is not None:
         raise ValueError(f"{key.day} {key.secid}: входные файлы пусты, предыдущий Parquet сохранён.")

@@ -5,6 +5,7 @@ r"""Проверяет объединение трёх источников и �
     python -m unittest discover -s tests -p test_merge_ticks.py
 """
 
+import json
 import sqlite3
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
@@ -63,14 +64,14 @@ class MergeTicksTests(unittest.TestCase):
         with self.writer as db:
             db.execute("INSERT INTO trades VALUES (?,?,?,?,?,?)", (self.key.secid, us, num, price, 1, flags))
 
-    def add_archive(self, source, deals):
+    def add_archive(self, source, deals, *, exchange_time=True):
         """Записывает тестовый Parquet указанного источника по списку deals."""
         if source == "T-Bank":
             rows = [(ts, price, 1, side, "EXCHANGE", index)
                     for index, (ts, price, side) in enumerate(deals, start=1)]
             save_parquet(self.bank, self.key, rows, archive_source=source, metadata={})
         else:
-            rows = [(ts, price, 1, side, "EXCHANGE", index, num, 789, True)
+            rows = [(ts, price, 1, side, "EXCHANGE", index, num, 789, exchange_time)
                     for index, (ts, price, side, num) in enumerate(deals, start=1)]
             save_parquet(self.qscalp, self.key, rows, archive_source=source, metadata={},
                          extra_fields=(("trade_num", pa.int64()), ("open_interest", pa.int64()),
@@ -98,7 +99,8 @@ class MergeTicksTests(unittest.TestCase):
         self.assertEqual(len(self.result()), 3)
         self.assertEqual(ticks[100]["source_mask"], 7)
         self.assertEqual(ticks[100]["trade_num"], number)
-        self.assertEqual(ticks[100]["ts_msk"], self.ts + timedelta(microseconds=371))
+        self.assertEqual(ticks[100]["ts_msk"], self.ts + timedelta(microseconds=370))
+        self.assertEqual(ticks[100]["source"], "QUIK")
         self.assertEqual(ticks[100]["open_interest"], 789)
         self.assertEqual((ticks[101]["source_mask"], ticks[102]["source_mask"]), (2, 4))
 
@@ -111,28 +113,136 @@ class MergeTicksTests(unittest.TestCase):
         self.assertNotIn("trade_source", pq.read_schema(self.key.path_in(self.output)).names)
         self.assertEqual([row["price"] for row in self.result()], [100])
 
-    def test_identical_trades_keep_multiplicity_and_uncertain_ids_remain_null(self):
-        """Одинаковые сделки остаются двумя строками, номер ставится лишь при однозначности."""
-        self.add_archive("T-Bank", [(self.ts, 100, 1), (self.ts, 100, 1)])
-        self.add_archive("QScalp", [(self.ts, 100, 1, 1001), (self.ts, 100, 1, 1002)])
+    def test_whole_second_qscalp_preserves_ids_and_reports_ambiguous_bank_excess(self):
+        self.add_archive("T-Bank", [(self.ts + timedelta(milliseconds=ms), 100, 1)
+                                    for ms in (120, 450, 820)])
+        self.add_archive("QScalp", [(self.ts, 100, 1, 1001), (self.ts, 100, 1, 1002),
+                                    (self.ts + timedelta(seconds=1), 101, 1, 1003)])
         self.run_merge()
-        self.assertEqual([row["trade_num"] for row in self.result()], [None, None])
+        rows = self.result()
+        self.assertEqual([row["trade_num"] for row in rows], [1001, 1002, 1003])
+        self.assertEqual([row["source_mask"] for row in rows], [2, 2, 2])
+        self.assertEqual([row["time_precision_us"] for row in rows], [1_000_000] * 3)
+        self.assertEqual(pq.read_schema(self.key.path_in(self.output)).field("time_precision_us").type, pa.int32())
+        with closing(sqlite3.connect(self.output / "reconciliation.sqlite")) as db:
+            stats = json.loads(db.execute("SELECT stats FROM partitions").fetchone()[0])
+        self.assertEqual(stats["ambiguous_bank"], 3)
+        self.assertEqual(stats["ambiguous_bank_excess"], 1)
 
-    def test_keeps_proven_excess_across_overlapping_time_ranges(self):
+    def test_qscalp_with_fractional_seconds_keeps_millisecond_window(self):
+        self.add_archive("QScalp", [(self.ts, 100, 1, 1001),
+                                    (self.ts + timedelta(milliseconds=500), 101, 1, 1002)])
+        self.add_archive("T-Bank", [(self.ts + timedelta(microseconds=320), 100, 1),
+                                    (self.ts + timedelta(milliseconds=750), 100, 1)])
+        self.run_merge()
+        rows = self.result()
+        self.assertEqual([(r["trade_num"], r["source_mask"], r["time_precision_us"]) for r in rows],
+                         [(1001, 3, 1000), (1002, 2, 1000)])
+
+    def test_keeps_three_trade_numbers_across_overlapping_time_ranges(self):
         """Три биржевых номера с пересекающимися интервалами не схлопываются в две строки."""
         self.add_archive("T-Bank", [(self.ts, 100, 1), (self.ts + timedelta(microseconds=2), 100, 1)])
         for offset, number in ((0, 1001), (1, 1002), (2, 1003)):
             self.add_quik(self.ts + timedelta(microseconds=offset), number, 100)
         self.run_merge()
         self.assertEqual(len(self.result()), 3)
-        self.assertEqual([row["trade_num"] for row in self.result()], [None, None, None])
+        self.assertEqual([row["trade_num"] for row in self.result()], [1001, 1002, 1003])
 
-    def test_keeps_an_unmatched_trade_with_opposite_known_direction(self):
-        """Покупка и продажа с одинаковыми ценой, объёмом и временем остаются отдельно."""
+    def test_opposite_directions_keep_both_numbers_without_matching_bank_buy_to_sale(self):
         self.add_archive("T-Bank", [(self.ts, 100, 1)])
-        self.add_archive("QScalp", [(self.ts, 100, -1, 1001)])
+        self.add_archive("QScalp", [(self.ts, 100, -1, 1001), (self.ts, 100, 1, 1002)])
         self.run_merge()
-        self.assertCountEqual([row["direction"] for row in self.result()], [-1, 1])
+        self.assertCountEqual([(r["direction"], r["trade_num"], r["source_mask"]) for r in self.result()],
+                              [(-1, 1001, 2), (1, 1002, 3)])
+
+    def test_fills_missing_minute_but_reports_unverified_trade_in_covered_minute(self):
+        gap = self.ts - timedelta(minutes=5)
+        self.add_archive("QScalp", [(self.ts, 100, 1, 1001)])
+        self.add_archive("T-Bank", [(gap, 99, 1), (self.ts + timedelta(seconds=12), 102, 1)])
+        self.run_merge()
+        self.assertEqual([(r["price"], r["trade_num"], r["source_mask"]) for r in self.result()],
+                         [(99, None, 1), (100, 1001, 2)])
+        with closing(sqlite3.connect(self.output / "reconciliation.sqlite")) as db:
+            stats = json.loads(db.execute("SELECT stats FROM partitions").fetchone()[0])
+        self.assertEqual(stats["unverified_bank"], 1)
+        self.assertEqual(stats["added_T-Bank"], 1)
+
+    def test_rounding_at_end_of_second_prevents_duplicate_without_confirming_match(self):
+        last_second = self.ts + timedelta(seconds=59)
+        self.add_archive("QScalp", [(last_second, 100, 1, 1001)])
+        self.add_archive("T-Bank", [(last_second + timedelta(seconds=1), 100, 1)])
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(1001, 2)])
+
+    def test_unknown_direction_at_boundary_blocks_bank_without_confirming_source(self):
+        last_second = self.ts + timedelta(seconds=59)
+        self.add_archive("QScalp", [(last_second, 100, 0, 1001)])
+        self.add_archive("T-Bank", [(last_second + timedelta(seconds=1), 100, 1)])
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(1001, 2)])
+
+    def test_qscalp_without_trade_number_matches_quik_inside_second(self):
+        self.add_archive("QScalp", [(self.ts, 100, 1, None)])
+        self.add_quik(self.ts + timedelta(milliseconds=421), 1001, 100)
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["source_mask"], r["open_interest"]) for r in self.result()],
+                         [(1001, 6, 789)])
+
+    def test_qscalp_without_numbers_preserves_proven_excess_over_quik(self):
+        self.add_archive("QScalp", [(self.ts, 100, 1, None)] * 2)
+        self.add_quik(self.ts + timedelta(milliseconds=421), 1001, 100)
+        self.run_merge()
+        self.assertCountEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(1001, 4), (None, 2)])
+
+    def test_qscalp_frame_without_number_and_unrelated_quik_prevent_bank_gap_fill(self):
+        self.add_archive("QScalp", [(self.ts, 100, 1, None)], exchange_time=False)
+        self.add_quik(self.ts - timedelta(minutes=5), 1001, 99)
+        self.add_archive("T-Bank", [(self.ts, 100, 1)])
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(1001, 4), (None, 2)])
+
+    def test_qscalp_frame_can_compete_with_timed_row_for_bank_candidate(self):
+        rows = [(self.ts, 100, 1, 1, "EXCHANGE", 1, 1001, 789, True),
+                (self.ts + timedelta(seconds=1), 100, 1, 1, "EXCHANGE", 2, 1002, 789, False)]
+        save_parquet(self.qscalp, self.key, rows, archive_source="QScalp", metadata={},
+                     extra_fields=(("trade_num", pa.int64()), ("open_interest", pa.int64()),
+                                   ("exchange_time", pa.bool_())))
+        self.add_archive("T-Bank", [(self.ts, 100, 1)])
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(1001, 2), (1002, 2)])
+
+    def test_qscalp_frame_time_keeps_trade_number_without_confirming_gap(self):
+        self.add_archive("QScalp", [(self.ts, 100, 1, 1001)], exchange_time=False)
+        self.add_archive("T-Bank", [(self.ts - timedelta(minutes=5), 99, 1)])
+        self.run_merge()
+        self.assertEqual([(r["trade_num"], r["time_precision_us"], r["source_mask"]) for r in self.result()],
+                         [(1001, None, 2)])
+
+    def test_late_archives_rebuild_only_changed_date_and_keep_existing_trade_numbers(self):
+        old_key = ArchiveKey(self.day - timedelta(days=1), self.key.asset, self.key.secid)
+        save_parquet(self.bank, old_key, [(self.ts - timedelta(days=1), 100, 1, 1, "EXCHANGE", 1)],
+                     archive_source="T-Bank", metadata={})
+        gap = self.ts - timedelta(minutes=5)
+        self.add_archive("T-Bank", [(gap, 99, 1), (self.ts, 100, 1)])
+        self.run_merge("--from", old_key.day.isoformat())
+        old_path = old_key.path_in(self.output)
+        old_stamp = old_path.stat().st_mtime_ns
+        self.assertEqual([r["trade_num"] for r in self.result()], [None, None])
+
+        self.add_archive("QScalp", [(self.ts, 100, 1, 1001)])
+        self.run_merge("--from", old_key.day.isoformat())
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in self.result()], [(None, 1), (1001, 3)])
+
+        self.add_quik(gap, 1000, 99)
+        self.run_merge("--from", old_key.day.isoformat())
+        before = self.result()
+        self.assertEqual([(r["trade_num"], r["source_mask"]) for r in before], [(1000, 5), (1001, 3)])
+        current_path = self.key.path_in(self.output)
+        stamp = current_path.stat().st_mtime_ns
+        self.run_merge("--from", old_key.day.isoformat())
+        self.assertEqual(self.result(), before)
+        self.assertEqual(current_path.stat().st_mtime_ns, stamp)
+        self.assertEqual(old_path.stat().st_mtime_ns, old_stamp)
 
     def test_reads_historical_quik_wal_and_skips_today_without_rewriting(self):
         """Из активной базы берёт прошлую дату, а новая сегодняшняя запись не меняет результат."""

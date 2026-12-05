@@ -39,9 +39,11 @@ python -m unittest discover -s tests -p test_tbank_download_ticks.py
 python -m unittest discover -s tests -p test_qscalp_download_ticks.py
 ```
 
-`test_merge_ticks.py` проверяет сопоставление трёх источников, кратность
-сделок, фильтрацию по `trade_source`, чтение SQLite QUIK с WAL, переход даты
-МСК и вывод прогресса.
+`test_merge_ticks.py` проверяет сопоставление трёх источников, сохранение
+разных биржевых номеров, секундные и миллисекундные окна, заполнение
+пропусков и счётчики спорных строк. Также проверяются фильтрация по
+`trade_source`, чтение SQLite QUIK с WAL, переход даты МСК, позднее
+поступление архивов и повторный запуск с неизменившимися данными.
 Использует PyArrow из `T-Bank/requirements.txt`.
 
 ```powershell

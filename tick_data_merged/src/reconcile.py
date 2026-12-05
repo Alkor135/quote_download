@@ -7,13 +7,16 @@ r"""Сопоставляет тики по биржевому номеру и т
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 from itertools import accumulate
 
 
 BANK, QSCALP, QUIK = 1, 2, 4
 SOURCE_NAMES = {BANK: "T-Bank", QSCALP: "QScalp", QUIK: "QUIK"}
+MILLISECOND_US = 1_000
+SECOND_US = 1_000_000
+MINUTE_US = 60 * SECOND_US
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +38,9 @@ class Tick:
         return self.price, self.qty, self.side
 
     def limits(self) -> tuple[int, int]:
-        """Возвращает допустимый интервал времени второго источника относительно сделки."""
-        if self.precision == 1000:
-            return self.ts, self.ts + 999
+        """Возвращает включительные границы сопоставления по биржевому времени."""
+        if self.precision in (MILLISECOND_US, SECOND_US):
+            return self.ts, self.ts + self.precision - 1
         return self.ts - 1, self.ts + 1
 
 
@@ -60,90 +63,131 @@ def unique_by_number(ticks: list[Tick], stats: Counter) -> dict[int, Tick]:
     return by_id
 
 
-def interval_excess(ranges: list[tuple[int, int, Tick]]) -> list[Tick]:
-    """Возвращает избыток после максимально возможного сопоставления интервалов с позициями."""
-    if not ranges:
-        return []
-    pending = sorted(enumerate(ranges), key=lambda item: item[1][0], reverse=True)
+@dataclass(slots=True)
+class TimePoints:
+    """Хранит упорядоченные метки одной сигнатуры и границы диапазонов их совпадений."""
+
+    indices: list[int] = field(default_factory=list)
+    times: list[int] = field(default_factory=list)
+    changes: list[int] = field(default_factory=lambda: [0])
+    intervals: int = 0
+
+
+@dataclass(slots=True)
+class TimeMatches:
+    """Хранит подтверждённые пары, строки без кандидатов и счётчики спорных точных меток."""
+
+    pairs: dict[int, Tick]
+    unmatched_points: list[Tick]
+    unmatched_intervals: list[Tick]
+    ambiguous_points: int
+    excess_points: int
+
+
+def interval_excess(ranges: list[tuple[int, int, int]]) -> list[int]:
+    """Возвращает индексы окон QScalp, оставшихся после максимального сопоставления.
+
+    Каждый входной кортеж задаёт полуоткрытый диапазон индексов подходящих
+    сделок QUIK внутри одной сигнатуры и индекс строки QScalp.
+    """
+    pending = sorted(ranges, reverse=True)
     active = []
     excess = []
-    for index in range(pending[-1][1][0], max(end for _, end, _ in ranges)):
-        while pending and pending[-1][1][0] <= index:
-            sequence, (_, end, tick) = pending.pop()
-            heappush(active, (end, sequence, tick))
-        while active and active[0][0] <= index:
-            excess.append(heappop(active)[2])
+    for point in range(pending[-1][0], max(right for _, right, _ in ranges)):
+        while pending and pending[-1][0] <= point:
+            _, right, index = pending.pop()
+            heappush(active, (right, index))
+        while active and active[0][0] <= point:
+            excess.append(heappop(active)[1])
         if active:
             heappop(active)
-    excess.extend(tick for _, _, tick in active)
+    excess.extend(index for _, index in active)
     return excess
 
 
-def merge_by_time(base: list[Tick], other: list[Tick], stats: Counter, *, bank_clock: bool = False) -> list[Tick]:
-    """Сопоставляет other с base один к одному, учитывая округление времени при bank_clock."""
-    if not base:
-        return other.copy()
-    if not other:
-        return base.copy()
-    base_groups = defaultdict(list)
-    side_times = defaultdict(list)
-    unknown_times = defaultdict(list)
-    for index, tick in sorted(enumerate(base), key=lambda item: item[1].ts):
+def match_by_time(points: list[Tick], intervals: list[Tick], *, bank_clock: bool = False,
+                  keep_interval_excess: bool = False) -> TimeMatches:
+    """Сверяет точные метки points с окнами intervals и возвращает пары по индексам intervals.
+
+    При bank_clock учитывает округление Т-Банка вверх на 1 мкс как возможное
+    совпадение. Строки со служебным временем конкурируют за точные метки
+    с совместимой сигнатурой на протяжении всего раздела. Они и сделки
+    с неизвестным направлением не подтверждают пару. При keep_interval_excess
+    в несопоставленные окна QScalp включается доказуемый избыток относительно
+    QUIK. Избыток точек оценивается снизу по числу доступных окон.
+    """
+    groups = defaultdict(TimePoints)
+    for index, tick in sorted(enumerate(points), key=lambda item: item[1].ts):
+        group = groups[tick.signature()]
+        group.indices.append(index)
+        group.times.append(tick.ts)
+        group.changes.append(0)
+    has_unknown_side = any(side == 0 for _, _, side in groups)
+    claims = {}
+    unmatched_intervals = []
+    excess_ranges = defaultdict(list)
+    for index, tick in enumerate(intervals):
+        sides = (tick.side,)
+        if tick.side == 0:
+            sides = (0, -1, 1)
+        elif has_unknown_side:
+            sides = (tick.side, 0)
+        candidates = 0
+        exact_index = None
+        compatible_groups = 0
         if tick.precision is not None:
-            base_groups[tick.signature()].append((tick.ts, index))
-            side_times[tick.price, tick.qty].append(tick.ts)
-            if tick.side == 0:
-                unknown_times[tick.price, tick.qty].append(tick.ts)
-
-    other_groups = defaultdict(list)
-    result = base.copy()
-    for tick in other:
-        if tick.precision is None:
-            stats["ambiguous"] += 1
-            continue
-        other_groups[tick.signature()].append(tick)
-
-    for signature, ticks in other_groups.items():
-        positions = base_groups[signature]
-        values = [value for value, _ in positions]
-        sides = (unknown_times if signature[2] else side_times)[signature[:2]]
-        changes = [0] * (len(values) + 1)
-        candidates = []
-        for tick in ticks:
             first, last = tick.limits()
-            left, exact_right = bisect_left(values, first), bisect_right(values, last)
-            # Метка Т-Банка иногда округлена вверх на 1 мкс. Граница даёт только возможное совпадение.
-            possible_last = last + int(bank_clock and tick.precision == 1000)
-            right = bisect_right(values, possible_last) if last != possible_last else exact_right
-            if left < right:
-                candidates.append((left, right, exact_right, tick))
-                changes[left] += 1
-                changes[right] -= 1
-            elif bisect_left(sides, first) < bisect_right(sides, possible_last):
-                stats["conflicts"] += 1
+            possible_last = last + int(bank_clock and tick.precision > 1)
+        for side in sides:
+            signature = (tick.price, tick.qty, side)
+            group = groups.get(signature)
+            if group is None:
+                continue
+            if tick.precision is None:
+                left, right = 0, len(group.times)
             else:
-                result.append(tick)
-                stats[f"added_{SOURCE_NAMES[tick.source]}"] += 1
+                left = bisect_left(group.times, first)
+                right = bisect_right(group.times, possible_last, lo=left)
+            if left == right:
+                continue
+            group.changes[left] += 1
+            group.changes[right] -= 1
+            group.intervals += 1
+            candidates += right - left
+            if keep_interval_excess:
+                compatible_groups += 1
+                excess_group, excess_range = signature, (left, right, index)
+            if tick.precision is not None and side == tick.side and side != 0 and group.times[left] <= last:
+                exact_index = group.indices[left]
+        if candidates == 0:
+            unmatched_intervals.append(tick)
+        elif candidates == 1 and exact_index is not None:
+            claims[index] = exact_index
+        if keep_interval_excess and compatible_groups == 1 and tick.precision is not None:
+            excess_ranges[excess_group].append(excess_range)
 
-        degrees = list(accumulate(changes))
-        ambiguous = []
-        for left, right, exact_right, tick in candidates:
-            if right == exact_right == left + 1 and degrees[left] == 1:
-                index = positions[left][1]
-                result[index] = enrich(result[index], tick)
-                stats["matched_time"] += 1
-            else:
-                ambiguous.append((left, right, tick))
-        stats["ambiguous"] += len(ambiguous)
-        for tick in interval_excess(ambiguous):
-            # Известно число сделок, но нельзя восстановить соответствие биржевых номеров.
-            result.append(replace(tick, number=None, interest=None))
-            stats[f"added_{SOURCE_NAMES[tick.source]}"] += 1
-    return result
+    degrees = [0] * len(points)
+    excess = 0
+    for group in groups.values():
+        covered = 0
+        for index, degree in zip(group.indices, accumulate(group.changes)):
+            degrees[index] = degree
+            covered += degree > 0
+        excess += max(0, covered - group.intervals)
+    pairs = {index: points[point] for index, point in claims.items() if degrees[point] == 1}
+    for ranges in excess_ranges.values():
+        unmatched_intervals.extend(intervals[index] for index in interval_excess(ranges))
+    unmatched_points = [tick for tick, degree in zip(points, degrees, strict=True) if degree == 0]
+    return TimeMatches(pairs, unmatched_points, unmatched_intervals, len(points) - len(unmatched_points) - len(pairs),
+                       excess)
 
 
 def merge_ticks(bank: list[Tick], qscalp: list[Tick], quik: list[Tick]) -> tuple[list[Tick], Counter]:
-    """Возвращает сверенные сделки из трёх списков и счётчики принятых решений."""
+    """Возвращает сверенные сделки и счётчики, сохраняя известные биржевые номера.
+
+    Т-Банк дополняет дни без других источников и пустые минуты с надёжными
+    биржевыми метками в остальных минутах. Спорные строки учитываются в счётчиках.
+    """
     stats = Counter()
     quik_ids = unique_by_number(quik, stats)
     qscalp_ids = unique_by_number(qscalp, stats)
@@ -162,13 +206,39 @@ def merge_ticks(bank: list[Tick], qscalp: list[Tick], quik: list[Tick]) -> tuple
 
     # Строка QScalp без номера может совпасть только с ещё несопоставленной строкой QUIK.
     qscalp_without_id = [tick for tick in qscalp if tick.number is None]
-    secondary = Counter()
-    reference.extend(merge_by_time(unmatched_quik, qscalp_without_id, secondary))
-    for metric in ("matched_time", "ambiguous", "conflicts"):
-        stats[metric] += secondary[metric]
+    if unmatched_quik and qscalp_without_id:
+        matched = match_by_time(unmatched_quik, qscalp_without_id, keep_interval_excess=True)
+        updates = {tick.number: enrich(tick, qscalp_without_id[index]) for index, tick in matched.pairs.items()}
+        reference.extend(updates.get(tick.number, tick) for tick in unmatched_quik)
+        reference.extend(matched.unmatched_intervals)
+        stats["matched_time"] += len(updates)
+        stats["ambiguous_qscalp"] = len(qscalp_without_id) - len(updates) - len(matched.unmatched_intervals)
+        stats["ambiguous"] += stats["ambiguous_qscalp"]
+    else:
+        reference.extend(unmatched_quik)
+        reference.extend(qscalp_without_id)
     reference.extend(qscalp_ids.values())
-    result = merge_by_time(bank, reference, stats, bank_clock=True)
-    return sorted(result, key=lambda tick: tick.ts), stats
+
+    if not reference:
+        stats["added_T-Bank"] = len(bank)
+        return sorted(bank, key=lambda tick: tick.ts), stats
+    if bank:
+        matched = match_by_time(bank, reference, bank_clock=True)
+        for index, tick in matched.pairs.items():
+            reference[index] = enrich(reference[index], tick)
+        stats["matched_time"] += len(matched.pairs)
+        stats["ambiguous_bank"] = matched.ambiguous_points
+        stats["ambiguous_bank_excess"] = matched.excess_points
+        stats["ambiguous"] += matched.ambiguous_points
+        added = []
+        unknown_clock = any(tick.precision is None for tick in qscalp_without_id)
+        if not unknown_clock and all(tick.precision is not None for tick in reference):
+            occupied = {tick.ts // MINUTE_US for tick in reference}
+            added = [tick for tick in matched.unmatched_points if tick.ts // MINUTE_US not in occupied]
+        stats["added_T-Bank"] = len(added)
+        stats["unverified_bank"] = len(matched.unmatched_points) - len(added)
+        reference.extend(added)
+    return sorted(reference, key=lambda tick: tick.ts), stats
 
 
 def minute_differences(inputs: dict[int, list[Tick]]) -> dict[int, dict[str, list[int]]]:
@@ -180,7 +250,7 @@ def minute_differences(inputs: dict[int, list[Tick]]) -> dict[int, dict[str, lis
     minutes = set()
     for source, ticks in inputs.items():
         for tick in ticks:
-            minute = tick.ts // 60_000_000
+            minute = tick.ts // MINUTE_US
             counts = providers[SOURCE_NAMES[source]][minute]
             counts[0] += 1
             counts[{1: 1, -1: 2, 0: 3}[tick.side]] += tick.qty
