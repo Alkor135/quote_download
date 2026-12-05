@@ -5,7 +5,8 @@ r"""Собирает сверенную историю сделок RTS и MIX �
 биржевые сделки в отдельный Parquet на дату и контракт с полями source и
 source_mask для происхождения строк. Сопоставление сделок выполняет модуль
 src/reconcile.py. Реестр фиксирует входные данные и сверку. Полоса прогресса
-показывает этапы поиска источников и обработки разделов.
+показывает этапы поиска источников и обработки разделов. В конце скрипт
+выводит первую и последнюю даты со сделками в реестре по RTS и MIX.
 
 Примеры запуска из корня проекта
 
@@ -242,7 +243,7 @@ def reconcile_partition(output: Path, key: ArchiveKey, sources: dict, cache: sql
 
 
 def synchronize(args: argparse.Namespace) -> int:
-    """Сверяет разделы по args, показывает ход работы и возвращает код завершения."""
+    """Сверяет разделы по args, выводит прогресс и даты сделок в реестре, возвращает код завершения."""
     print("Подготовка сверки тиков.", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     lock_path = args.output / ".merge.lock"
@@ -272,9 +273,19 @@ def synchronize(args: argparse.Namespace) -> int:
                     progress.close()
                     print(f"{key.day} {key.secid}: {error}", file=sys.stderr, flush=True)
             progress.show(len(inputs), force=True)
+        date_ranges = {asset: (first_day, last_day) for asset, first_day, last_day in cache.execute("""
+            SELECT asset, MIN(archive_date), MAX(archive_date)
+            FROM partitions
+            WHERE rows > 0
+            GROUP BY asset
+        """)}
 
     print(f"Сохранено {totals['saved']}, без изменений {totals['unchanged']}, "
           f"пустых {totals['empty']}, ошибок {totals['errors']}.", flush=True)
+    print("Первая и последняя даты в БД (МСК)", flush=True)
+    for asset in ASSETS:
+        date_range = " — ".join(date_ranges[asset]) if asset in date_ranges else "нет данных"
+        print(f"{asset}  {date_range}", flush=True)
     return int(bool(totals["errors"]))
 
 

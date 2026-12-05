@@ -175,7 +175,25 @@ class MergeTicksTests(unittest.TestCase):
         self.assertTrue(any("Сверка" in line and "[" in line and "0/1" in line for line in lines))
         self.assertTrue(any("Сверка" in line and "1/1" in line and "100%" in line for line in lines))
         self.assertNotIn("\r", output.getvalue())
-        self.assertIn("Сохранено 1", lines[-1])
+        self.assertTrue(any(line.startswith("Сохранено 1,") for line in lines))
+        self.assertEqual(lines[-2:], ["RTS  нет данных", "MIX  2026-12-01 — 2026-12-01"])
+
+    def test_reports_dates_from_entire_database_after_a_filtered_run(self):
+        for ts, asset, secid, origin in (
+            (datetime(2026, 11, 25, 21), "MIX", "MXZ6", "DEALER"),
+            (datetime(2026, 11, 26, 21), "RTS", "RIZ6", "EXCHANGE"),
+            (datetime(2026, 11, 30, 21), "MIX", "MXZ6", "EXCHANGE"),
+        ):
+            key = ArchiveKey(ts.date(), asset, secid)
+            save_parquet(self.bank, key, [(ts, 100, 1, 1, origin, 1)], archive_source="T-Bank", metadata={})
+        self.add_quik(self.ts, 1001, 100)
+        self.run_merge("--from", "2026-11-25")
+
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main([*self.args, "--instruments", "MIX"], today=self.today), 0)
+        self.assertEqual(output.getvalue().splitlines()[-2:],
+                         ["RTS  2026-11-26 — 2026-11-26", "MIX  2026-11-30 — 2026-12-01"])
 
     def test_terminal_progress_updates_one_line(self):
         """Терминал получает возврат каретки при обновлении и перевод строки в конце."""
